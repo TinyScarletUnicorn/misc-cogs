@@ -1,6 +1,5 @@
 import logging
 import os
-import textwrap
 import timeit
 import warnings
 from collections import deque
@@ -9,14 +8,20 @@ from io import BytesIO
 
 import aioodbc
 import discord
-import prettytable
 import pytz
 import sys
 from redbot.core import checks, commands, data_manager
 from redbot.core.bot import Red
-from redbot.core.utils.chat_formatting import box, inline, pagify
-from tsutils.time import DISCORD_DEFAULT_TZ
+from redbot.core.utils.chat_formatting import bold, inline
 import pyodbc
+
+from .database import initialize_schema
+from .output import (
+    ACTION_COLORS,
+    format_log_entry,
+    pages_to_text,
+    paginate_log_entries,
+)
 
 warnings.filterwarnings("ignore")  # AIOODBC sucks
 logger = logging.getLogger('red.misc-cogs.sqlactivitylog')
@@ -46,43 +51,6 @@ ALL_COLUMNS = [
     ('msg_type', 'Type'),
     ('clean_content', 'Message'),
 ]
-
-CREATE_TABLE = '''
-CREATE TABLE IF NOT EXISTS messages(
-  rowid INTEGER PRIMARY KEY ASC AUTOINCREMENT,
-  timestamp TIMESTAMP NOT NULL,
-  server_id STRING NOT NULL,
-  channel_id STRING NOT NULL,
-  user_id STRING NOT NULL,
-  msg_type STRING NOT NULL,
-  content STRING NOT NULL,
-  clean_content STRING NOT NULL)
-'''
-
-CREATE_INDEX_1 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_channel_id_user_id_timestamp
-ON messages(server_id, channel_id, user_id, timestamp)
-'''
-
-CREATE_INDEX_2 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_user_id_timestamp
-ON messages(server_id, user_id, timestamp)
-'''
-
-CREATE_INDEX_3 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_clean_content
-ON messages(server_id, clean_content)
-'''
-
-CREATE_INDEX_4 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_timestamp
-ON messages(server_id, timestamp)
-'''
-
-CREATE_INDEX_5 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_channel_id_timestamp
-ON messages(server_id, channel_id, timestamp)
-'''
 
 MAX_LOGS = 500
 
@@ -194,7 +162,10 @@ class SqlActivityLogger(commands.Cog):
                 "so data deletion requests can only be made by the bot owner and "
                 "Discord itself.  If you need your data deleted, please contact a "
                 "bot owner.\n\n\n")
-        data += await self.query_and_save(None, None, GET_USER_DATA_QUERY, values, column_data)
+        result_pages = await self.query_and_save(
+            None, None, GET_USER_DATA_QUERY, values, column_data
+        )
+        data += pages_to_text(result_pages)
 
         return {"user_data.txt": BytesIO(data.encode())}
 
@@ -236,11 +207,7 @@ class SqlActivityLogger(commands.Cog):
         self.pool = await aioodbc.create_pool(dsn=dsn, autocommit=True, after_created=conn_attributes)
         async with self.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(CREATE_TABLE)
-                await cur.execute(CREATE_INDEX_1)
-                await cur.execute(CREATE_INDEX_2)
-                await cur.execute(CREATE_INDEX_3)
-                await cur.execute(CREATE_INDEX_4)
+                await initialize_schema(cur)
         await self.purge()
         self.lock = False
 
@@ -383,9 +350,23 @@ class SqlActivityLogger(commands.Cog):
         await self.query_and_show(ctx, server, CONTENT_QUERY, values, column_data)
 
     async def query_and_show(self, ctx, server, query, values, column_data, max_rows=MAX_LOGS * 2, verbose=True):
-        result_text = await self.query_and_save(ctx, server, query, values, column_data, max_rows, verbose)
-        for p in pagify(result_text):
-            await ctx.send(box(p))
+        result_pages = await self.query_and_save(ctx, server, query, values, column_data, max_rows, verbose)
+        for page in result_pages:
+            view = discord.ui.LayoutView()
+            for item in page:
+                if item.is_container:
+                    view.add_item(
+                        discord.ui.Container(
+                            discord.ui.TextDisplay(item.text),
+                            accent_color=item.accent_color,
+                        )
+                    )
+                else:
+                    view.add_item(discord.ui.TextDisplay(item.text))
+            await ctx.send(
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     async def query_and_save(self, ctx, server, query, values, column_data, max_rows=MAX_LOGS * 2, verbose=True):
         before_time = timeit.default_timer()
@@ -405,54 +386,68 @@ class SqlActivityLogger(commands.Cog):
             column_data.append((missing_col, missing_col))
 
         column_names = [c[0] for c in column_data]
-        column_headers = [c[1] for c in column_data]
 
-        tbl = prettytable.PrettyTable(column_headers)
-        tbl.hrules = prettytable.HEADER
-        tbl.vrules = prettytable.NONE
-        tbl.align = 'l'
+        log_entries = []
+
+        header = None
+        if verbose:
+            header = "{} results fetched in {}s".format(
+                len(rows), round(execution_time, 2)
+            )
 
         for idx, row in enumerate(rows):
-            if idx > max_rows:
+            if idx >= max_rows:
                 break
 
-            table_row = list()
             cols = next(zip(*row.cursor_description))
+            output_values = {}
+            accent_color = None
 
             for col in column_names:
                 if col not in cols:
-                    table_row.append('')
                     continue
                 raw_value = row[cols.index(col)]
                 value = str(raw_value)
                 if col == 'timestamp':
-                    # Assign a UTC timezone to the datetime
-                    raw_value = raw_value.replace(tzinfo=pytz.utc)
-                    # Change the UTC timezone to PT
-                    raw_value = DISCORD_DEFAULT_TZ.normalize(raw_value)
-                    value = raw_value.strftime("%F %X")
+                    if isinstance(raw_value, datetime):
+                        raw_value = raw_value.replace(tzinfo=pytz.utc)
+                        value = discord.utils.format_dt(raw_value)
                 if col == 'channel_id':
-                    channel = server.get_channel(int(value)) if server else None
+                    is_channel_id = value.isdecimal() or (
+                        value.startswith("-") and value[1:].isdecimal()
+                    )
+                    channel_id = int(value) if is_channel_id else None
+                    channel = server.get_channel(channel_id) if server and channel_id is not None else None
                     value = channel.name if channel else value
+                    value = inline("#{}".format(value))
                 if col == 'user_id':
-                    member = server.get_member(int(value)) if server else None
+                    is_user_id = value.isdecimal() or (
+                        value.startswith("-") and value[1:].isdecimal()
+                    )
+                    user_id = int(value) if is_user_id else None
+                    member = server.get_member(user_id) if server and user_id is not None else None
                     value = member.name if member else value
+                    value = inline("@{}".format(value))
                 if col == 'server_id':
-                    server_obj = self.bot.get_guild(int(value))
+                    is_server_id = value.isdecimal() or (
+                        value.startswith("-") and value[1:].isdecimal()
+                    )
+                    server_id = int(value) if is_server_id else None
+                    server_obj = self.bot.get_guild(server_id) if server_id is not None else None
                     value = server_obj.name if server_obj else value
+                    value = inline("sv[{}]".format(value))
+                if col == 'msg_type':
+                    accent_color = ACTION_COLORS.get(value)
+                    value = bold('[{}]'.format(value))
                 if col == 'clean_content':
-                    value = value.replace('```', '~~~')
-                    value = value.replace('`', '\\`')
-                    value = '\n'.join(textwrap.wrap(value, 60))
-                table_row.append(value)
+                    value = ">>> {}".format(value)
 
-            tbl.add_row(table_row)
+                output_values[col] = value
 
-        result_text = ""
-        if verbose:
-            result_text = "{} results fetched in {}s\n{}".format(
-                len(rows), round(execution_time, 2), tbl.get_string())
-        return result_text
+            log_entries.append(format_log_entry(output_values, accent_color))
+
+        return paginate_log_entries(log_entries, header)
+
 
     @commands.Cog.listener("on_message_edit")
     async def on_message_edit(self, before, after):
