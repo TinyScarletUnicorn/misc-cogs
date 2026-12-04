@@ -15,6 +15,14 @@ from redbot.core.bot import Red
 from redbot.core.utils.chat_formatting import bold, inline
 import pyodbc
 
+from .database import initialize_schema
+from .output import (
+    ACTION_COLORS,
+    format_log_entry,
+    pages_to_text,
+    paginate_log_entries,
+)
+
 warnings.filterwarnings("ignore")  # AIOODBC sucks
 logger = logging.getLogger('red.misc-cogs.sqlactivitylog')
 
@@ -35,12 +43,6 @@ def _data_file(file_name: str) -> str:
 TIMESTAMP_FORMAT = '%Y-%m-%d %X'  # YYYY-MM-DD HH:MM:SS
 DB_FILE = _data_file("log.db")
 
-ACTION_COLORS = {
-    "EDIT": 0xFEE750,
-    "DELETE": 0xED4245,
-}
-MAX_PAGE_LEN = 4000
-
 ALL_COLUMNS = [
     ('timestamp', 'Time (PT)'),
     ('server_id', 'Server'),
@@ -49,43 +51,6 @@ ALL_COLUMNS = [
     ('msg_type', 'Type'),
     ('clean_content', 'Message'),
 ]
-
-CREATE_TABLE = '''
-CREATE TABLE IF NOT EXISTS messages(
-  rowid INTEGER PRIMARY KEY ASC AUTOINCREMENT,
-  timestamp TIMESTAMP NOT NULL,
-  server_id STRING NOT NULL,
-  channel_id STRING NOT NULL,
-  user_id STRING NOT NULL,
-  msg_type STRING NOT NULL,
-  content STRING NOT NULL,
-  clean_content STRING NOT NULL)
-'''
-
-CREATE_INDEX_1 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_channel_id_user_id_timestamp
-ON messages(server_id, channel_id, user_id, timestamp)
-'''
-
-CREATE_INDEX_2 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_user_id_timestamp
-ON messages(server_id, user_id, timestamp)
-'''
-
-CREATE_INDEX_3 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_clean_content
-ON messages(server_id, clean_content)
-'''
-
-CREATE_INDEX_4 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_timestamp
-ON messages(server_id, timestamp)
-'''
-
-CREATE_INDEX_5 = '''
-CREATE INDEX IF NOT EXISTS idx_messages_server_id_channel_id_timestamp
-ON messages(server_id, channel_id, timestamp)
-'''
 
 MAX_LOGS = 500
 
@@ -197,7 +162,10 @@ class SqlActivityLogger(commands.Cog):
                 "so data deletion requests can only be made by the bot owner and "
                 "Discord itself.  If you need your data deleted, please contact a "
                 "bot owner.\n\n\n")
-        data += await self.query_and_save(None, None, GET_USER_DATA_QUERY, values, column_data)
+        result_pages = await self.query_and_save(
+            None, None, GET_USER_DATA_QUERY, values, column_data
+        )
+        data += pages_to_text(result_pages)
 
         return {"user_data.txt": BytesIO(data.encode())}
 
@@ -239,12 +207,7 @@ class SqlActivityLogger(commands.Cog):
         self.pool = await aioodbc.create_pool(dsn=dsn, autocommit=True, after_created=conn_attributes)
         async with self.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(CREATE_TABLE)
-                await cur.execute(CREATE_INDEX_1)
-                await cur.execute(CREATE_INDEX_2)
-                await cur.execute(CREATE_INDEX_3)
-                await cur.execute(CREATE_INDEX_4)
-                await cur.execute(CREATE_INDEX_5)
+                await initialize_schema(cur)
         await self.purge()
         self.lock = False
 
@@ -391,8 +354,19 @@ class SqlActivityLogger(commands.Cog):
         for page in result_pages:
             view = discord.ui.LayoutView()
             for item in page:
-                view.add_item(item)
-            await ctx.send(view=view)
+                if item.is_container:
+                    view.add_item(
+                        discord.ui.Container(
+                            discord.ui.TextDisplay(item.text),
+                            accent_color=item.accent_color,
+                        )
+                    )
+                else:
+                    view.add_item(discord.ui.TextDisplay(item.text))
+            await ctx.send(
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     async def query_and_save(self, ctx, server, query, values, column_data, max_rows=MAX_LOGS * 2, verbose=True):
         before_time = timeit.default_timer()
@@ -413,21 +387,21 @@ class SqlActivityLogger(commands.Cog):
 
         column_names = [c[0] for c in column_data]
 
-        logs: list[list[discord.ui.Item]] = []
-        log_page = []
-        page_len = 0
+        log_entries = []
 
+        header = None
         if verbose:
-            vtext = "{} results fetched in {}s".format(len(rows), round(execution_time, 2))
-            log_page.append(discord.ui.TextDisplay(vtext))
-            page_len += len(vtext)
+            header = "{} results fetched in {}s".format(
+                len(rows), round(execution_time, 2)
+            )
 
         for idx, row in enumerate(rows):
-            if idx > max_rows:
+            if idx >= max_rows:
                 break
 
             cols = next(zip(*row.cursor_description))
             output_values = {}
+            accent_color = None
 
             for col in column_names:
                 if col not in cols:
@@ -435,47 +409,44 @@ class SqlActivityLogger(commands.Cog):
                 raw_value = row[cols.index(col)]
                 value = str(raw_value)
                 if col == 'timestamp':
-                    raw_value = raw_value.replace(tzinfo=pytz.utc)
-                    value = discord.utils.format_dt(raw_value)
+                    if isinstance(raw_value, datetime):
+                        raw_value = raw_value.replace(tzinfo=pytz.utc)
+                        value = discord.utils.format_dt(raw_value)
                 if col == 'channel_id':
-                    channel = server.get_channel(int(value)) if server else None
+                    is_channel_id = value.isdecimal() or (
+                        value.startswith("-") and value[1:].isdecimal()
+                    )
+                    channel_id = int(value) if is_channel_id else None
+                    channel = server.get_channel(channel_id) if server and channel_id is not None else None
                     value = channel.name if channel else value
                     value = inline("#{}".format(value))
                 if col == 'user_id':
-                    member = server.get_member(int(value)) if server else None
+                    is_user_id = value.isdecimal() or (
+                        value.startswith("-") and value[1:].isdecimal()
+                    )
+                    user_id = int(value) if is_user_id else None
+                    member = server.get_member(user_id) if server and user_id is not None else None
                     value = member.name if member else value
                     value = inline("@{}".format(value))
                 if col == 'server_id':
-                    server_obj = self.bot.get_guild(int(value))
+                    is_server_id = value.isdecimal() or (
+                        value.startswith("-") and value[1:].isdecimal()
+                    )
+                    server_id = int(value) if is_server_id else None
+                    server_obj = self.bot.get_guild(server_id) if server_id is not None else None
                     value = server_obj.name if server_obj else value
                     value = inline("sv[{}]".format(value))
                 if col == 'msg_type':
-                    output_values['color'] = ACTION_COLORS.get(value)
+                    accent_color = ACTION_COLORS.get(value)
                     value = bold('[{}]'.format(value))
                 if col == 'clean_content':
                     value = ">>> {}".format(value)
 
                 output_values[col] = value
 
-            first_line = " • ".join(output_values[k] for k in ["msg_type", "server_id", "channel_id", "user_id", "timestamp"] if k in output_values)
-            clean_content = output_values.get("clean_content", "")
-            full_content = "\n".join([first_line, clean_content])
+            log_entries.append(format_log_entry(output_values, accent_color))
 
-            if page_len + len(full_content) > MAX_PAGE_LEN:
-                logs.append(log_page)
-                log_page = []
-                page_len = 0
-
-            log_page.append(
-                discord.ui.Container(
-                    discord.ui.TextDisplay(full_content),
-                    accent_color=output_values['color']
-                )
-            )
-            page_len += len(full_content)
-
-        logs.append(log_page)
-        return logs
+        return paginate_log_entries(log_entries, header)
 
 
     @commands.Cog.listener("on_message_edit")
