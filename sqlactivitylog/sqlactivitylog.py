@@ -241,6 +241,7 @@ class SqlActivityLogger(commands.Cog):
                 await cur.execute(CREATE_INDEX_2)
                 await cur.execute(CREATE_INDEX_3)
                 await cur.execute(CREATE_INDEX_4)
+                await cur.execute(CREATE_INDEX_5)
         await self.purge()
         self.lock = False
 
