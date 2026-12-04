@@ -1,6 +1,5 @@
 import logging
 import os
-import textwrap
 import timeit
 import warnings
 from collections import deque
@@ -9,13 +8,11 @@ from io import BytesIO
 
 import aioodbc
 import discord
-import prettytable
 import pytz
 import sys
 from redbot.core import checks, commands, data_manager
 from redbot.core.bot import Red
-from redbot.core.utils.chat_formatting import box, inline, pagify
-from tsutils.time import DISCORD_DEFAULT_TZ
+from redbot.core.utils.chat_formatting import bold, inline
 import pyodbc
 
 warnings.filterwarnings("ignore")  # AIOODBC sucks
@@ -37,6 +34,12 @@ def _data_file(file_name: str) -> str:
 
 TIMESTAMP_FORMAT = '%Y-%m-%d %X'  # YYYY-MM-DD HH:MM:SS
 DB_FILE = _data_file("log.db")
+
+ACTION_COLORS = {
+    "EDIT": 0xFEE750,
+    "DELETE": 0xED4245,
+}
+MAX_PAGE_LEN = 4000
 
 ALL_COLUMNS = [
     ('timestamp', 'Time (PT)'),
@@ -384,9 +387,12 @@ class SqlActivityLogger(commands.Cog):
         await self.query_and_show(ctx, server, CONTENT_QUERY, values, column_data)
 
     async def query_and_show(self, ctx, server, query, values, column_data, max_rows=MAX_LOGS * 2, verbose=True):
-        result_text = await self.query_and_save(ctx, server, query, values, column_data, max_rows, verbose)
-        for p in pagify(result_text):
-            await ctx.send(box(p))
+        result_pages = await self.query_and_save(ctx, server, query, values, column_data, max_rows, verbose)
+        for page in result_pages:
+            view = discord.ui.LayoutView()
+            for item in page:
+                view.add_item(item)
+            await ctx.send(view=view)
 
     async def query_and_save(self, ctx, server, query, values, column_data, max_rows=MAX_LOGS * 2, verbose=True):
         before_time = timeit.default_timer()
@@ -406,54 +412,71 @@ class SqlActivityLogger(commands.Cog):
             column_data.append((missing_col, missing_col))
 
         column_names = [c[0] for c in column_data]
-        column_headers = [c[1] for c in column_data]
 
-        tbl = prettytable.PrettyTable(column_headers)
-        tbl.hrules = prettytable.HEADER
-        tbl.vrules = prettytable.NONE
-        tbl.align = 'l'
+        logs: list[list[discord.ui.Item]] = []
+        log_page = []
+        page_len = 0
+
+        if verbose:
+            vtext = "{} results fetched in {}s".format(len(rows), round(execution_time, 2))
+            log_page.append(discord.ui.TextDisplay(vtext))
+            page_len += len(vtext)
 
         for idx, row in enumerate(rows):
             if idx > max_rows:
                 break
 
-            table_row = list()
             cols = next(zip(*row.cursor_description))
+            output_values = {}
 
             for col in column_names:
                 if col not in cols:
-                    table_row.append('')
                     continue
                 raw_value = row[cols.index(col)]
                 value = str(raw_value)
                 if col == 'timestamp':
-                    # Assign a UTC timezone to the datetime
                     raw_value = raw_value.replace(tzinfo=pytz.utc)
-                    # Change the UTC timezone to PT
-                    raw_value = DISCORD_DEFAULT_TZ.normalize(raw_value)
-                    value = raw_value.strftime("%F %X")
+                    value = discord.utils.format_dt(raw_value)
                 if col == 'channel_id':
                     channel = server.get_channel(int(value)) if server else None
                     value = channel.name if channel else value
+                    value = inline("#{}".format(value))
                 if col == 'user_id':
                     member = server.get_member(int(value)) if server else None
                     value = member.name if member else value
+                    value = inline("@{}".format(value))
                 if col == 'server_id':
                     server_obj = self.bot.get_guild(int(value))
                     value = server_obj.name if server_obj else value
+                    value = inline("sv[{}]".format(value))
+                if col == 'msg_type':
+                    output_values['color'] = ACTION_COLORS.get(value)
+                    value = bold('[{}]'.format(value))
                 if col == 'clean_content':
-                    value = value.replace('```', '~~~')
-                    value = value.replace('`', '\\`')
-                    value = '\n'.join(textwrap.wrap(value, 60))
-                table_row.append(value)
+                    value = ">>> {}".format(value)
 
-            tbl.add_row(table_row)
+                output_values[col] = value
 
-        result_text = ""
-        if verbose:
-            result_text = "{} results fetched in {}s\n{}".format(
-                len(rows), round(execution_time, 2), tbl.get_string())
-        return result_text
+            first_line = " • ".join(output_values[k] for k in ["msg_type", "server_id", "channel_id", "user_id", "timestamp"] if k in output_values)
+            clean_content = output_values.get("clean_content", "")
+            full_content = "\n".join([first_line, clean_content])
+
+            if page_len + len(full_content) > MAX_PAGE_LEN:
+                logs.append(log_page)
+                log_page = []
+                page_len = 0
+
+            log_page.append(
+                discord.ui.Container(
+                    discord.ui.TextDisplay(full_content),
+                    accent_color=output_values['color']
+                )
+            )
+            page_len += len(full_content)
+
+        logs.append(log_page)
+        return logs
+
 
     @commands.Cog.listener("on_message_edit")
     async def on_message_edit(self, before, after):
