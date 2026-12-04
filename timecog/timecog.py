@@ -1,14 +1,12 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from io import BytesIO
 from typing import Any, Optional, Tuple
 
 import discord
 import pytz
-import time
-from dateutil.relativedelta import relativedelta
 from discord import User
 from redbot.core import Config, checks, commands
 from redbot.core.bot import Red
@@ -16,35 +14,26 @@ from redbot.core.utils.chat_formatting import box, inline, pagify
 from tsutils.helper_functions import repeating_timer
 from tsutils.user_interaction import send_cancellation_message
 
+from .time_utils import (
+    EXACT_DATETIME_PATTERNS,
+    EXACT_DURATION_CASE_INSENSITIVE_PATTERN,
+    EXACT_DURATION_PATTERN,
+    SHORT_DT_FORMAT,
+    START_DELAY_PATTERN,
+    TIME_AT_PATTERNS,
+    TIME_IN_PATTERN,
+    datetime_from_match,
+    fmt_hrs_mins,
+    fmt_time_short,
+    format_rm_time,
+    localize_datetime,
+    tin2tdelta,
+    timestr_to_time,
+    tzstr_to_tz,
+    utcnow,
+)
+
 logger = logging.getLogger('red.misc-cogs.timecog')
-
-tz_lookup = dict([(pytz.timezone(x).localize(datetime.now()).tzname(), pytz.timezone(x))
-                  for x in pytz.all_timezones])
-
-time_at_regeces = [
-    r'^\s*(?:(?:(?P<year>\d{4})[-/])?(?P<month>\d+)[-/](?P<day>\d+) )?(?:(?P<hour>\d+):?(?P<minute>\d\d)? ?(?P<merid>pm|am)?)?(?: \"?(?P<input>.*)\"?)?$',
-]
-
-time_in_regeces = [
-    r'^\s*((?:-?\d+ ?(?:m|h|d|w|y|s)\w* ?)+|now)\b(?: (.+))?$',  # One tinstr
-    r'^\s*((?:-?\d+ ?(?:m|h|d|w|y|s)\w* ?)+)\b\s*(?:\||in|start(?:ing)? in)\s*((?:-?\d+ ?(?:m|h|d|w|y|s)\w* ?)+|now)\b(?: (.*))?$',
-    # Unused
-]
-
-exact_tats = [
-    r'^\s*(?P<year>\d{4})[-/](?P<month>\d+)[-/](?P<day>\d+) (?P<hour>\d+):(?P<minute>\d\d) ?(?P<merid>pm|am)?\s*$',
-    r'^\s*(?P<year>\d{4})[-/](?P<month>\d+)[-/](?P<day>\d+)\s*$',
-    r'^\s*(?P<month>\d+)[-/](?P<day>\d+)\s*$',
-    r'^\s*(?P<hour>\d+):(?P<minute>\d\d) ?(?P<merid>\d?pm|am)?\s*$',
-    r'^\s*(?P<hour>\d+) ?(?P<merid>\d?pm|am)\s*$',
-]
-
-exact_tins = [
-    r'^\s*((?:-?\d+ ?(?:m|h|d|w|y|s)\w* ?)+)$',  # One tinstr
-]
-
-DT_FORMAT = "%A, %b %-d, %Y at %-I:%M %p"
-SHORT_DT_FORMAT = "%b %-d, %Y at %-I:%M %p"
 
 
 class TimeCog(commands.Cog):
@@ -102,16 +91,13 @@ class TimeCog(commands.Cog):
 
     async def restart_loop(self):
         while True:
-            try:
-                await asyncio.sleep(60 * 60)
-                if self._reminder_loop.done():
-                    logger.info("Refreshing TimeCog loop...")
-                    e = self._reminder_loop.exception()
-                    if e:
-                        logger.error("Exception in TimeCog loop: {!r}".format(e))
-                    self._reminder_loop = self.bot.loop.create_task(self.reminderloop())
-            except Exception:
-                pass
+            await asyncio.sleep(60 * 60)
+            if self._reminder_loop.done():
+                logger.info("Refreshing TimeCog loop...")
+                error = self._reminder_loop.exception()
+                if error is not None:
+                    logger.error("Exception in TimeCog loop: {!r}".format(error))
+                self._reminder_loop = self.bot.loop.create_task(self.reminderloop())
 
     async def remindme_parse(self, ctx, timestr):
         """Reminds you to do something at a specified time
@@ -121,12 +107,13 @@ class TimeCog(commands.Cog):
         [p]remindme 4:13 PM Do something!
         [p]remindme 2020-05-03 Do something!
         [p]remindme 04-13 Do something!
+        [p]remindme monday 11:00am Do something!
         """
 
         user_timezone, set_tz = await self.get_timezone(ctx.author)
 
-        for ar in time_at_regeces:
-            match = re.search(ar, timestr, re.IGNORECASE)
+        for pattern in TIME_AT_PATTERNS:
+            match = pattern.search(timestr)
             if not match or re.match(r"\d+ [^ap][^m]", timestr, re.IGNORECASE):
                 continue
             match = match.groupdict()
@@ -137,78 +124,52 @@ class TimeCog(commands.Cog):
                 return
 
             now = datetime.now(tz=user_timezone)
-            defaults = {
-                'year': now.year,
-                'month': now.month,
-                'day': now.day,
-                'hour': now.hour,
-                'minute': 0,
-                'merid': 'AM'
-            }
-            if not any([match[k] for k in defaults]):
-                continue
-            defaults.update({k: v for k, v in match.items() if v})
-            text = defaults.pop('input')
-            for key in defaults:
-                if key not in ['merid']:
-                    defaults[key] = int(defaults[key])
-            if defaults['merid'].lower() == 'pm' and defaults['hour'] <= 12:
-                defaults['hour'] += 12
-            elif defaults['merid'] == 'NONE' and defaults['hour'] < now.hour:
-                defaults['hour'] += 12
-            if defaults['hour'] >= 24:
-                defaults['day'] += int(defaults['hour'] // 24)
-                defaults['hour'] = defaults['hour'] % 24
-            del defaults['merid']
             try:
-                rmtime = user_timezone.localize(datetime(**defaults))
+                parsed_datetime = datetime_from_match(match, now, 'AM')
+                if parsed_datetime is None:
+                    continue
+                reminder_datetime, weekday = parsed_datetime
+                rmtime = localize_datetime(user_timezone, reminder_datetime)
             except ValueError as e:
                 await ctx.send(inline(str(e).capitalize()))
                 return
-            if rmtime < now:
+            text = match['input']
+            if not weekday and rmtime < now:
                 rmtime += timedelta(days=1)
             rmtime = rmtime.astimezone(pytz.utc).replace(tzinfo=None)
             break
         else:
-            ir = time_in_regeces[0]
-            match = re.search(ir, timestr, re.IGNORECASE)
+            match = TIME_IN_PATTERN.search(timestr)
             if not match:  # Only use the first one
                 raise commands.UserFeedbackCheckFailure("Invalid time string: " + timestr)
             tinstrs, text = match.groups()
-            rmtime = datetime.utcnow()
+            rmtime = utcnow()
             try:
                 rmtime += tin2tdelta(tinstrs)
             except OverflowError:
                 raise commands.UserFeedbackCheckFailure(
                     inline("That's way too far in the future!  Please keep it in your lifespan!"))
 
-        if rmtime < (datetime.utcnow() - timedelta(seconds=1)):
+        if rmtime < (utcnow() - timedelta(seconds=1)):
             raise commands.UserFeedbackCheckFailure(inline("You can't set a reminder in the past!  If only..."))
 
         return rmtime, text
 
     @commands.group(usage="<time> <reminder>", aliases=['remindmeat', 'remindmein'], invoke_without_command=True)
     async def remindme(self, ctx, *, timestr):
-        rmtime, text = await self.remindme_parse(ctx, timestr)
-        if text is None:
-            if ctx.message.reference is None:
-                return await ctx.send_help()
-            text = ctx.message.reference.resolved.content
-        user_timezone, set_tz = await self.get_timezone(ctx.author)
-        user_show_tz = await self.config.user(ctx.author).show_tz()
-
-        async with self.config.user(ctx.author).reminders() as rms:
-            rms.append((rmtime.timestamp(), text, -1, 0))
-
-        response = "I will tell you " + format_rm_time(ctx.channel, rmtime, text, user_timezone, user_show_tz)
-        if not set_tz:
-            response += '. Configure your personal timezone with `{0.prefix}pref timezone` for accurate times.'.format(
-                ctx)
-        await ctx.send(response)
+        await self._add_reminder(ctx, timestr, 0, "I will tell you ")
 
     @commands.command(usage="<time> <reminder>")
     @checks.mod_or_permissions(manage_messages=True)
     async def remindmehere(self, ctx, *, timestr):
+        await self._add_reminder(
+            ctx,
+            timestr,
+            ctx.channel.id,
+            "In this channel, I will tell you ",
+        )
+
+    async def _add_reminder(self, ctx, timestr, channel_id, response_prefix):
         rmtime, text = await self.remindme_parse(ctx, timestr)
         if text is None:
             if ctx.message.reference is None:
@@ -218,10 +179,9 @@ class TimeCog(commands.Cog):
         user_show_tz = await self.config.user(ctx.author).show_tz()
 
         async with self.config.user(ctx.author).reminders() as rms:
-            rms.append((rmtime.timestamp(), text, -1, ctx.channel.id))
+            rms.append((rmtime.timestamp(), text, -1, channel_id))
 
-        response = "In this channel, I will tell you " + format_rm_time(ctx.channel, rmtime, text, user_timezone,
-                                                                        user_show_tz)
+        response = response_prefix + format_rm_time(ctx.channel, rmtime, text, user_timezone, user_show_tz)
         if not set_tz:
             response += '. Configure your personal timezone with `{0.prefix}pref timezone` for accurate times.'.format(
                 ctx)
@@ -239,7 +199,7 @@ class TimeCog(commands.Cog):
         [p]remindme every 1d in 3 minutes Do something!
         [p]remindme every 1 week | 3 minutes something!
         """
-        match = re.search(time_in_regeces[1], text, re.IGNORECASE)
+        match = START_DELAY_PATTERN.search(text)
         if match:
             tinstrs, tinstart, reminder = match.groups()
             if reminder is None:
@@ -247,20 +207,20 @@ class TimeCog(commands.Cog):
                     return await ctx.send_help()
                 reminder = ctx.message.reference.resolved.content
         else:
-            match = re.search(time_in_regeces[0], text, re.IGNORECASE)
+            match = TIME_IN_PATTERN.search(text)
             if not match:
                 await ctx.send("Invalid interval")
                 return
             tinstart = "now"
             tinstrs, reminder = match.groups()
-        start = (datetime.utcnow() + tin2tdelta(tinstart)).timestamp()
+        start = (utcnow() + tin2tdelta(tinstart)).timestamp()
         async with self.config.user(ctx.author).reminders() as rms:
             rms.append((start, reminder, tin2tdelta(tinstrs).total_seconds(), 0))
         user_show_tz = await self.config.user(ctx.author).show_tz()
-        m = await ctx.send("I will tell you {} and every {} seconds after that."
-                           "".format(format_rm_time(
+        await ctx.send("I will tell you {} and every {} seconds after that."
+                       "".format(format_rm_time(
             ctx.channel,
-            datetime.utcnow() + tin2tdelta(tinstart),
+            utcnow() + tin2tdelta(tinstart),
             reminder,
             (await self.get_timezone(ctx.author))[0],
             user_show_tz),
@@ -334,7 +294,7 @@ class TimeCog(commands.Cog):
         [p]schedule name 1d Do something!
         [p]schedule name 5 hours Do something!
         """
-        match = re.search(time_in_regeces[0], text, re.IGNORECASE)
+        match = TIME_IN_PATTERN.search(text)
         if match:
             tinstart = "now"
             tinstrs, reminder = match.groups()
@@ -343,9 +303,9 @@ class TimeCog(commands.Cog):
                     return await ctx.send_help()
                 reminder = ctx.message.reference.resolved.content
         else:
-            match = re.search(time_in_regeces[1], text, re.IGNORECASE)
+            match = START_DELAY_PATTERN.search(text)
             if not match:
-                if name.isdigit() or re.search(time_in_regeces[0], name + " .", re.IGNORECASE):
+                if name.isdigit() or TIME_IN_PATTERN.search(name + " ."):
                     await ctx.send("Invalid interval.  Remember to put 'name' as the first argument.")
                 else:
                     await ctx.send_help()
@@ -355,7 +315,7 @@ class TimeCog(commands.Cog):
                 if ctx.message.reference is None:
                     return await ctx.send_help()
                 reminder = ctx.message.reference.resolved.content
-        start = (datetime.utcnow() + tin2tdelta(tinstart)).timestamp()
+        start = (utcnow() + tin2tdelta(tinstart)).timestamp()
 
         async with self.config.guild(ctx.guild).schedules() as schedules:
             if name in schedules:
@@ -374,18 +334,25 @@ class TimeCog(commands.Cog):
         await asyncio.sleep(5.)
         await m.delete()
 
+    async def _update_schedule(self, ctx, name, updates):
+        async with self.config.guild(ctx.guild).schedules() as schedules:
+            if name not in schedules:
+                await ctx.send("There is no schedule with this name.")
+                return False
+            schedules[name].update(updates)
+        return True
+
     @schedule.command(aliases=["start"])
     async def begin(self, ctx, name, *, start_time):
         """Sets the start time for a schedule."""
         start_time = await self.exact_tartintodt(ctx, start_time)
         if start_time is None:
             return
-        async with self.config.guild(ctx.guild).schedules() as schedules:
-            if name not in schedules:
-                await ctx.send("There is no schedule with this name.")
-                return
-            schedules[name]['start'] = start_time.timestamp()
-            schedules[name]['time'] = start_time.timestamp()
+        start_timestamp = start_time.timestamp()
+        if not await self._update_schedule(
+            ctx, name, {'start': start_timestamp, 'time': start_timestamp}
+        ):
+            return
         await ctx.tick()
 
     @schedule.command()
@@ -394,37 +361,28 @@ class TimeCog(commands.Cog):
         end_time = await self.exact_tartintodt(ctx, end_time)
         if end_time is None:
             return
-        async with self.config.guild(ctx.guild).schedules() as schedules:
-            if name not in schedules:
-                await ctx.send("There is no schedule with this name.")
-                return
-            schedules[name]['end'] = end_time.timestamp()
+        if not await self._update_schedule(ctx, name, {'end': end_time.timestamp()}):
+            return
         await ctx.tick()
 
     @schedule.command()
     async def interval(self, ctx, name, *, interval_time):
         """Sets the interval for a schedule."""
-        if not re.match(exact_tins[0], interval_time):
+        if not EXACT_DURATION_PATTERN.match(interval_time):
             await ctx.send("Invalid interval.")
             return
         interval = tin2tdelta(interval_time)
         if interval is None:
             return
-        async with self.config.guild(ctx.guild).schedules() as schedules:
-            if name not in schedules:
-                await ctx.send("There is no schedule with this name.")
-                return
-            schedules[name]['interval'] = interval.total_seconds()
+        if not await self._update_schedule(ctx, name, {'interval': interval.total_seconds()}):
+            return
         await ctx.tick()
 
     @schedule.command()
     async def message(self, ctx, name, *, message):
         """Sets the message for a schedule."""
-        async with self.config.guild(ctx.guild).schedules() as schedules:
-            if name not in schedules:
-                await ctx.send("There is no schedule with this name.")
-                return
-            schedules[name]['message'] = message
+        if not await self._update_schedule(ctx, name, {'message': message}):
+            return
         await ctx.tick()
 
     @schedule.group()
@@ -480,21 +438,15 @@ class TimeCog(commands.Cog):
     @schedule.command()
     async def enable(self, ctx, name):
         """Enable a schedule."""
-        async with self.config.guild(ctx.guild).schedules() as schedules:
-            if name not in schedules:
-                await ctx.send("There is no schedule with this name.")
-                return
-            schedules[name]['enabled'] = True
+        if not await self._update_schedule(ctx, name, {'enabled': True}):
+            return
         await ctx.tick()
 
     @schedule.command()
     async def disable(self, ctx, name):
         """Disable a schedule."""
-        async with self.config.guild(ctx.guild).schedules() as schedules:
-            if name not in schedules:
-                await ctx.send("There is no schedule with this name.")
-                return
-            schedules[name]['enabled'] = False
+        if not await self._update_schedule(ctx, name, {'enabled': False}):
+            return
         await ctx.tick()
 
     @schedule.command(name="remove")
@@ -514,7 +466,7 @@ class TimeCog(commands.Cog):
             o = ""
             for n, s in schedules.items():
                 o += " - {}{}\n".format(n, " (disabled)" if not s['enabled'] else " (expired)" if s[
-                                                                                                      'end'] < datetime.utcnow().timestamp() else "")
+                                                                                                      'end'] < utcnow().timestamp() else "")
                 o += "   - Start Time: {}\n".format(datetime.fromtimestamp(s['start']).strftime(SHORT_DT_FORMAT))
                 o += "   - Next Time: {}\n".format(datetime.fromtimestamp(s['time']).strftime(SHORT_DT_FORMAT))
                 o += "   - End Time: {}\n".format(datetime.fromtimestamp(s['end']).strftime(SHORT_DT_FORMAT))
@@ -531,7 +483,7 @@ class TimeCog(commands.Cog):
             async for _ in repeating_timer(10, lambda: self == self.bot.get_cog('TimeCog')):
                 urs = await self.config.all_users()
                 gds = await self.config.all_guilds()
-                now = datetime.utcnow()
+                now = utcnow()
                 for u in urs:
                     for c, rm in enumerate(urs[u]['reminders']):
                         if datetime.fromtimestamp(float(rm[0])) < now:
@@ -567,7 +519,7 @@ class TimeCog(commands.Cog):
         """Displays the current time in the supplied timezone"""
         try:
             tz_obj = tzstr_to_tz(tz)
-        except Exception as e:
+        except commands.UserFeedbackCheckFailure:
             await ctx.send("Failed to parse tz: " + tz)
             return
 
@@ -582,21 +534,20 @@ class TimeCog(commands.Cog):
         The order of arguments does not matter.
         Times should either contain am or pm or will be interpreted in 24-hour time.
         """
-        tz_obj = time_obj = None
 
         try:
             tz_obj = tzstr_to_tz(tz)
-        except Exception:
+        except commands.UserFeedbackCheckFailure:
             try:
                 tz_obj = tzstr_to_tz(timestr)
                 timestr, tz = tz, timestr
-            except Exception:
+            except commands.UserFeedbackCheckFailure:
                 await ctx.send("Failed to parse tz: " + tz)
                 return
 
         try:
             time_obj = timestr_to_time(timestr)
-        except Exception as e:
+        except commands.UserFeedbackCheckFailure:
             await ctx.send("Failed to parse argument: " + timestr)
             return
 
@@ -614,10 +565,10 @@ class TimeCog(commands.Cog):
     async def exact_tartintodt(self, ctx, timestr, allowtat=True):
         user_timezone, set_tz = await self.get_timezone(ctx.author)
 
-        for ar in exact_tats:
+        for pattern in EXACT_DATETIME_PATTERNS:
             if not allowtat:
                 continue
-            match = re.match(ar, timestr, re.IGNORECASE)
+            match = pattern.match(timestr)
             if not match:
                 continue
             match = match.groupdict()
@@ -628,28 +579,12 @@ class TimeCog(commands.Cog):
                 return
 
             now = datetime.now(tz=user_timezone)
-            defaults = {
-                'year': now.year,
-                'month': now.month,
-                'day': now.day,
-                'hour': now.hour,
-                'minute': now.minute,
-                'merid': 'NONE'
-            }
-            defaults.update({k: v for k, v in match.items() if v})
-            for key in defaults:
-                if key not in ['merid']:
-                    defaults[key] = int(defaults[key])
-            if defaults['merid'] == 'pm' and defaults['hour'] <= 12:
-                defaults['hour'] += 12
-            elif defaults['merid'] == 'NONE' and defaults['hour'] < now.hour:
-                defaults['hour'] += 12
-            if defaults['hour'] >= 24:
-                defaults['day'] += int(defaults['hour'] // 24)
-                defaults['hour'] = defaults['hour'] % 24
-            del defaults['merid']
             try:
-                rmtime = user_timezone.localize(datetime(**defaults))
+                parsed_datetime = datetime_from_match(match, now, 'NONE')
+                if parsed_datetime is None:
+                    continue
+                reminder_datetime, _ = parsed_datetime
+                rmtime = localize_datetime(user_timezone, reminder_datetime)
             except ValueError as e:
                 await ctx.send(inline(str(e).capitalize()))
                 return
@@ -658,12 +593,11 @@ class TimeCog(commands.Cog):
             rmtime = rmtime.astimezone(pytz.utc).replace(tzinfo=None)
             break
         else:
-            ir = exact_tins[0]
-            match = re.search(ir, timestr, re.IGNORECASE)
+            match = EXACT_DURATION_CASE_INSENSITIVE_PATTERN.search(timestr)
             if not match:  # Only use the first one
                 raise commands.UserFeedbackCheckFailure("Invalid time string: " + timestr)
             tinstrs, = match.groups()
-            rmtime = datetime.utcnow()
+            rmtime = utcnow()
             try:
                 rmtime += tin2tdelta(tinstrs)
             except OverflowError:
@@ -680,133 +614,3 @@ class TimeCog(commands.Cog):
         if (tz := await cog.get_user_timezone(user)) is None:
             return pytz.UTC, False
         return tz, True
-
-
-def timestr_to_time(timestr):
-    timestr = timestr.replace(" ", "")
-    try:
-        return time.strptime(timestr, "%H:%M")
-    except ValueError:
-        pass
-    try:
-        return time.strptime(timestr, "%I:%M%p")
-    except ValueError:
-        pass
-    try:
-        return time.strptime(timestr, "%I%p")
-    except ValueError:
-        pass
-    raise commands.UserFeedbackCheckFailure("Invalid Time: " + timestr)
-
-
-def fmt_hrs_mins(seconds):
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    return '{}hrs {}mins'.format(int(hours), int(minutes))
-
-
-def fmt_time_short(dt):
-    return dt.strftime("%I:%M %p")
-
-
-def tzstr_to_tz(tzstr: str):
-    tzstr = tzstr.upper().strip()
-    if tzstr in ('EST', 'EDT', 'ET'):
-        return pytz.timezone('America/New_York')
-    if tzstr in ('MST', 'MDT', 'MT'):
-        return pytz.timezone('America/North_Dakota/Center')
-    if tzstr in ('PST', 'PDT', 'PT'):
-        return pytz.timezone('America/Los_Angeles')
-    if tzstr in ('CST', 'CDT', 'CT'):
-        return pytz.timezone('America/Chicago')
-    if tzstr in ('JP', 'JST', 'JT'):
-        return pytz.timezone('Japan')
-    if tzstr in ('NA', 'US'):
-        return timezone(timedelta(hours=-8))
-    if tzstr in tz_lookup:
-        return tz_lookup[tzstr]
-    if (match := re.match(r"^UTC([-+]\d+)$", tzstr)):
-        return timezone(timedelta(hours=int(match.group(1))))
-    for tz in pytz.all_timezones:
-        if tzstr in tz.upper().split("/"):
-            return pytz.timezone(tz)
-    for tz in pytz.all_timezones:
-        if tzstr in tz.upper():
-            return pytz.timezone(tz)
-    raise commands.UserFeedbackCheckFailure("Invalid timezone: " + tzstr)
-
-
-def tin2tdelta(tinstr):
-    if tinstr.lower().strip() == "now":
-        return timedelta(0)
-    tins = re.findall(r'(-?\d+) ?([a-z]+) ?', tinstr.lower())
-    o = timedelta()
-    for tin, unit in tins:
-        try:
-            tin = int(tin)
-            if unit[:2] == 'mo':
-                o += relativedelta(months=+tin)
-            elif unit[0] == 'm':
-                o += timedelta(minutes=tin)
-            elif unit[0] == 'h':
-                o += timedelta(hours=tin)
-            elif unit[0] == 'd':
-                o += timedelta(days=tin)
-            elif unit[0] == 'w':
-                o += timedelta(weeks=tin)
-            elif unit[0] == 'y':
-                o += relativedelta(years=+tin)
-            elif unit[0] == 's':
-                raise commands.UserFeedbackCheckFailure(
-                    "We aren't exact enough to use seconds! If you need that precision, try this: https://www.timeanddate.com/timer/")
-            else:
-                raise commands.UserFeedbackCheckFailure(inline(
-                    "Invalid unit: {}\nPlease use minutes, hours, days, weeks, months, or, if you're feeling especially zealous, years.".format(
-                        unit)))
-        except OverflowError:
-            raise commands.UserFeedbackCheckFailure(inline("Come on... Be reasonable :/"))
-    return o
-
-
-def ydhm(seconds):
-    y, seconds = divmod(seconds, 60 * 60 * 24 * 365)
-    d, seconds = divmod(seconds, 60 * 60 * 24)
-    h, seconds = divmod(seconds, 60 * 60)
-    m, seconds = divmod(seconds, 60)
-    y, d, h, m = [int(val) for val in (y, d, h, m)]
-    ret = []
-    if y:
-        ret.append("{} yr".format(y) + ("s" if y > 1 else ''))
-    if d:
-        ret.append("{} day".format(d) + ("s" if d > 1 else ''))
-    if h:
-        ret.append("{} hr".format(h) + ("s" if h > 1 else ''))
-    if m:
-        ret.append("{} min".format(m) + ("s" if m > 1 else ''))
-    return " ".join(ret) or "<1 minute"
-
-
-def format_rm_time(ctx_channel, rmtime, text, D_TZ, show_tz):
-    if not isinstance(ctx_channel, discord.DMChannel) and not show_tz:
-        return "'{}' ({} from now)".format(
-            text,
-            ydhm((rmtime - datetime.utcnow()).total_seconds() + 2)
-        )
-    return "'{}' on {} {} ({} from now)".format(
-        text,
-        D_TZ.fromutc(rmtime).strftime(DT_FORMAT),
-        get_tz_name(D_TZ, rmtime),
-        ydhm((rmtime - datetime.utcnow()).total_seconds() + 2)
-    )
-
-
-def get_tz_name(tz, dt=None):
-    if dt is None:
-        dt = datetime.utcnow()
-    else:
-        dt = dt.replace(tzinfo=None)
-    tzname = tz.tzname(datetime(year=dt.year, month=1, day=1))
-    tznowname = tz.tzname(dt)
-    if tzname != tznowname and tznowname:
-        return "{} ({})".format(tzname, tznowname)
-    return tzname

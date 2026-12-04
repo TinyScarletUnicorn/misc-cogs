@@ -1,0 +1,324 @@
+import unittest
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytz
+
+from timecog import time_utils, timecog
+
+
+@asynccontextmanager
+async def async_context(value):
+    yield value
+
+
+class FrozenDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if tz is timezone.utc:
+            return datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)
+        value = datetime(2026, 12, 7, 12, 0)
+        if hasattr(tz, 'localize'):
+            return tz.localize(value)
+        return value.replace(tzinfo=tz)
+
+
+class RemindMeParseTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.timezone = pytz.timezone('America/Los_Angeles')
+        self.cog = object.__new__(timecog.TimeCog)
+        self.cog.get_timezone = AsyncMock(return_value=(self.timezone, True))
+        self.ctx = SimpleNamespace(author=object(), prefix='!', send=AsyncMock())
+
+    async def parse(self, timestr, tz=None, set_tz=True):
+        self.cog.get_timezone.return_value = (self.timezone if tz is None else tz, set_tz)
+        with patch.object(timecog, 'datetime', FrozenDateTime), patch.object(
+            time_utils, 'datetime', FrozenDateTime
+        ):
+            return await self.cog.remindme_parse(self.ctx, timestr)
+
+    async def parse_exact(self, timestr, tz=None, set_tz=True):
+        self.cog.get_timezone.return_value = (self.timezone if tz is None else tz, set_tz)
+        with patch.object(timecog, 'datetime', FrozenDateTime), patch.object(
+            time_utils, 'datetime', FrozenDateTime
+        ):
+            return await self.cog.exact_tartintodt(self.ctx, timestr)
+
+    async def test_weekday_reminder_uses_user_timezone(self):
+        reminder_time, text = await self.parse('wednesday 10:30pm Check this!')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 10, 6, 30))
+        self.assertEqual(text, 'Check this!')
+
+    async def test_same_weekday_rolls_forward_when_time_has_passed(self):
+        reminder_time, text = await self.parse('monday 11:00am Do something!')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 14, 19, 0))
+        self.assertEqual(text, 'Do something!')
+
+    async def test_same_weekday_uses_today_when_time_is_still_upcoming(self):
+        reminder_time, text = await self.parse('monday 1:00pm Do something!')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 7, 21, 0))
+        self.assertEqual(text, 'Do something!')
+
+    async def test_weekday_without_note_returns_none_for_reply_handling(self):
+        reminder_time, text = await self.parse('friday 9:15am')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 11, 17, 15))
+        self.assertIsNone(text)
+
+    async def test_fixed_offset_timezone_is_supported(self):
+        fixed_timezone = timezone(timedelta(hours=5, minutes=30))
+
+        reminder_time, text = await self.parse('friday 9:15am Note', tz=fixed_timezone)
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 11, 3, 45))
+        self.assertEqual(text, 'Note')
+
+    async def test_existing_absolute_datetime_format_is_preserved(self):
+        reminder_time, text = await self.parse('2026-12-10 06:12 Existing format')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 10, 14, 12))
+        self.assertEqual(text, 'Existing format')
+
+    async def test_clock_time_in_past_rolls_to_tomorrow(self):
+        reminder_time, text = await self.parse('10:30 AM Existing clock format')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 8, 18, 30))
+        self.assertEqual(text, 'Existing clock format')
+
+    async def test_relative_duration_format_is_preserved(self):
+        reminder_time, text = await self.parse('5 weeks Relative format')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 7, 20, 0) + timedelta(weeks=5))
+        self.assertEqual(text, 'Relative format')
+
+    async def test_relative_duration_in_the_past_is_rejected(self):
+        with self.assertRaises(timecog.commands.UserFeedbackCheckFailure):
+            await self.parse('-1 day Past reminder')
+
+    async def test_unparseable_input_is_rejected(self):
+        with self.assertRaises(timecog.commands.UserFeedbackCheckFailure):
+            await self.parse('not a time')
+
+    async def test_invalid_calendar_date_sends_feedback(self):
+        result = await self.parse('2026-02-30 10:00 Invalid date')
+
+        self.assertIsNone(result)
+        self.ctx.send.assert_awaited_once()
+
+    async def test_absolute_reminder_requires_configured_timezone(self):
+        result = await self.parse('monday 11:00am Reminder', set_tz=False)
+
+        self.assertIsNone(result)
+        self.ctx.send.assert_awaited_once()
+
+    async def test_extremely_large_relative_duration_is_rejected(self):
+        with self.assertRaises(timecog.commands.UserFeedbackCheckFailure):
+            await self.parse('999999999 days Too far')
+
+    async def test_exact_datetime_uses_shared_timezone_parser(self):
+        reminder_time = await self.parse_exact('2026-12-10 6:12pm')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 11, 2, 12))
+
+    async def test_exact_time_without_meridiem_uses_next_occurrence(self):
+        reminder_time = await self.parse_exact('6:12')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 8, 2, 12))
+
+    async def test_exact_time_normalizes_hours_over_24(self):
+        reminder_time = await self.parse_exact('25:00')
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 8, 9, 0))
+
+    async def test_exact_parser_supports_fixed_offset_timezones(self):
+        fixed_timezone = timezone(timedelta(hours=5, minutes=30))
+
+        reminder_time = await self.parse_exact('2026-12-10 6:12pm', tz=fixed_timezone)
+
+        self.assertEqual(reminder_time, datetime(2026, 12, 10, 12, 42))
+
+    async def test_shared_reminder_storage_preserves_channel_and_confirmation(self):
+        reminders = []
+        user_config = SimpleNamespace(
+            reminders=lambda: async_context(reminders),
+            show_tz=AsyncMock(return_value=True),
+        )
+        self.cog.config = SimpleNamespace(user=Mock(return_value=user_config))
+        self.cog.remindme_parse = AsyncMock(return_value=(datetime(2026, 12, 10), 'Do it'))
+        self.ctx.channel = object()
+
+        with patch.object(timecog, 'format_rm_time', return_value='at the right time'):
+            await self.cog._add_reminder(self.ctx, 'tomorrow Do it', 123, 'In this channel, I will tell you ')
+
+        self.assertEqual(reminders, [(datetime(2026, 12, 10).timestamp(), 'Do it', -1, 123)])
+        self.ctx.send.assert_awaited_once_with('In this channel, I will tell you at the right time')
+
+    async def test_schedule_updates_share_missing_schedule_feedback(self):
+        schedules = {'weekly': {'enabled': False, 'interval': 60}}
+        schedule_config = SimpleNamespace(schedules=lambda: async_context(schedules))
+        self.cog.config = SimpleNamespace(guild=Mock(return_value=schedule_config))
+        self.ctx.guild = object()
+
+        updated = await self.cog._update_schedule(
+            self.ctx, 'weekly', {'enabled': True, 'interval': 120}
+        )
+
+        self.assertTrue(updated)
+        self.assertEqual(schedules['weekly'], {'enabled': True, 'interval': 120})
+
+        self.ctx.send.reset_mock()
+        updated = await self.cog._update_schedule(self.ctx, 'missing', {'enabled': True})
+
+        self.assertFalse(updated)
+        self.ctx.send.assert_awaited_once_with('There is no schedule with this name.')
+
+    async def test_schedule_interval_rejects_uppercase_units_as_before(self):
+        interval_command = timecog.TimeCog.schedule.get_command('interval')
+
+        await interval_command.callback(self.cog, self.ctx, name='weekly', interval_time='1D')
+
+        self.ctx.send.assert_awaited_once_with('Invalid interval.')
+
+    async def test_time_command_reports_invalid_timezone(self):
+        await timecog.TimeCog.time.callback(self.cog, self.ctx, tz='Not/A_Timezone')
+
+        self.ctx.send.assert_awaited_once_with('Failed to parse tz: Not/A_Timezone')
+
+    async def test_timeto_reports_invalid_timezone(self):
+        await timecog.TimeCog.timeto.callback(
+            self.cog, self.ctx, tz='Not/A_Timezone', timestr='also invalid'
+        )
+
+        self.ctx.send.assert_awaited_once_with('Failed to parse tz: Not/A_Timezone')
+
+    async def test_timeto_reports_invalid_time(self):
+        await timecog.TimeCog.timeto.callback(self.cog, self.ctx, tz='PST', timestr='not a time')
+
+        self.ctx.send.assert_awaited_once_with('Failed to parse argument: not a time')
+
+    async def test_get_timezone_defaults_to_utc_without_preferences_cog(self):
+        self.cog.bot = SimpleNamespace(get_cog=Mock(return_value=None))
+
+        user_timezone, configured = await timecog.TimeCog.get_timezone(self.cog, self.ctx.author)
+
+        self.assertIs(user_timezone, pytz.UTC)
+        self.assertTrue(configured)
+
+    async def test_get_timezone_returns_utc_when_user_has_no_preference(self):
+        preferences = SimpleNamespace(get_user_timezone=AsyncMock(return_value=None))
+        self.cog.bot = SimpleNamespace(get_cog=Mock(return_value=preferences))
+
+        user_timezone, configured = await timecog.TimeCog.get_timezone(self.cog, self.ctx.author)
+
+        self.assertIs(user_timezone, pytz.UTC)
+        self.assertFalse(configured)
+
+    async def test_get_timezone_returns_user_preference(self):
+        preferences = SimpleNamespace(get_user_timezone=AsyncMock(return_value=self.timezone))
+        self.cog.bot = SimpleNamespace(get_cog=Mock(return_value=preferences))
+
+        user_timezone, configured = await timecog.TimeCog.get_timezone(self.cog, self.ctx.author)
+
+        self.assertIs(user_timezone, self.timezone)
+        self.assertTrue(configured)
+
+    async def test_export_and_delete_user_data(self):
+        user_config = SimpleNamespace(
+            reminders=AsyncMock(return_value=[(1, 'one'), (2, 'two')]),
+            clear=AsyncMock(),
+        )
+        self.cog.config = SimpleNamespace(user_from_id=Mock(return_value=user_config))
+
+        data = await self.cog.red_get_data_for_user(user_id=42)
+        self.assertEqual(data['user_data.txt'].getvalue(), b'You have 2 reminder(s) set.\n')
+
+        await self.cog.red_delete_data_for_user(requester=None, user_id=42)
+        user_config.clear.assert_awaited_once()
+
+    async def test_export_empty_user_data(self):
+        user_config = SimpleNamespace(reminders=AsyncMock(return_value=[]))
+        self.cog.config = SimpleNamespace(user_from_id=Mock(return_value=user_config))
+
+        data = await self.cog.red_get_data_for_user(user_id=42)
+
+        self.assertEqual(
+            data['user_data.txt'].getvalue(),
+            b'No data is stored for user with ID 42.\n',
+        )
+
+    async def test_cog_unload_cancels_reminder_loop(self):
+        reminder_loop = SimpleNamespace(cancel=Mock())
+        self.cog._reminder_loop = reminder_loop
+
+        self.cog.cog_unload()
+
+        reminder_loop.cancel.assert_called_once_with()
+
+
+class TimeUtilityTests(unittest.TestCase):
+    def test_timestr_to_time_accepts_supported_clock_formats(self):
+        self.assertEqual(time_utils.timestr_to_time('18:30').tm_hour, 18)
+        self.assertEqual(time_utils.timestr_to_time('6:30pm').tm_hour, 18)
+        self.assertEqual(time_utils.timestr_to_time('6pm').tm_hour, 18)
+
+    def test_timestr_to_time_rejects_invalid_values(self):
+        with self.assertRaises(timecog.commands.UserFeedbackCheckFailure):
+            time_utils.timestr_to_time('25:90')
+
+    def test_timezone_parser_supports_aliases_and_utc_offsets(self):
+        self.assertEqual(time_utils.tzstr_to_tz('PST').zone, 'America/Los_Angeles')
+        self.assertEqual(
+            time_utils.tzstr_to_tz('UTC+5').utcoffset(None),
+            timedelta(hours=5),
+        )
+
+    def test_duration_parser_combines_units(self):
+        self.assertEqual(
+            time_utils.tin2tdelta('1 day 2 hours 30 minutes'),
+            timedelta(days=1, hours=2, minutes=30),
+        )
+
+    def test_duration_parser_rejects_seconds(self):
+        with self.assertRaises(timecog.commands.UserFeedbackCheckFailure):
+            time_utils.tin2tdelta('5 seconds')
+
+    def test_utcnow_returns_a_naive_utc_datetime(self):
+        with patch.object(time_utils, 'datetime', FrozenDateTime):
+            self.assertEqual(time_utils.utcnow(), datetime(2026, 12, 7, 20, 0))
+
+    def test_duration_formatters_cover_short_and_long_values(self):
+        self.assertEqual(time_utils.fmt_hrs_mins(3661), '1hrs 1mins')
+        self.assertEqual(time_utils.ydhm(3602), '1 hr')
+        self.assertEqual(time_utils.ydhm(0), '<1 minute')
+
+    def test_timezone_name_includes_daylight_saving_name(self):
+        timezone_name = time_utils.get_tz_name(
+            pytz.timezone('America/Los_Angeles'),
+            datetime(2026, 7, 1),
+        )
+
+        self.assertEqual(timezone_name, 'PST (PDT)')
+
+    def test_reminder_format_hides_timezone_when_requested(self):
+        reminder_time = datetime(2026, 12, 7, 21, 0)
+        with patch.object(time_utils, 'utcnow', return_value=datetime(2026, 12, 7, 20, 0)):
+            result = time_utils.format_rm_time(object(), reminder_time, 'Task', pytz.UTC, False)
+
+        self.assertEqual(result, "'Task' (1 hr from now)")
+
+    def test_reminder_format_includes_local_time_when_visible(self):
+        reminder_time = datetime(2026, 12, 7, 20, 0)
+        user_timezone = pytz.timezone('America/Los_Angeles')
+        with patch.object(time_utils, 'utcnow', return_value=datetime(2026, 12, 7, 20, 0)):
+            result = time_utils.format_rm_time(object(), reminder_time, 'Task', user_timezone, True)
+
+        self.assertIn("'Task' on Monday, Dec 7, 2026 at 12:00 PM PST", result)
+
+
+if __name__ == '__main__':
+    unittest.main()
