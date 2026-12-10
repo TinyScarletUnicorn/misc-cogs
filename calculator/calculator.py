@@ -6,25 +6,106 @@ import asyncio
 import discord
 import re
 import sys
+import textwrap
 from io import BytesIO
 from functools import reduce
 from redbot.core import Config, checks, commands
 from redbot.core.utils.chat_formatting import box, inline, humanize_number
 from tsutils.helper_functions import timeout_after
 
+ANS_HISTORY_LIMIT = 5
+
+
+def _ans_numeric_slots(limit=ANS_HISTORY_LIMIT):
+    """Return ans1..ansL, longest first so alternations prefer ans10 over ans1."""
+    return sorted(('ans{}'.format(rank) for rank in range(1, limit + 1)), key=len, reverse=True)
+
+
+def _ans_s_alias_pattern(limit=ANS_HISTORY_LIMIT):
+    """Regex for ans plus 1..L-1 extra s characters (s count + 1 is the rank). Never matches for L=1."""
+    if limit <= 1:
+        return r'(?!)'
+    return r'\bans(s{1,%d})\b' % (limit - 1)
+
+
+def _ans_command_aliases(limit=ANS_HISTORY_LIMIT):
+    """Aliases: ans1..ansL plus ans followed by s*(rank-1) for ranks 2..L."""
+    aliases = ['ans{}'.format(rank) for rank in range(1, limit + 1)]
+    aliases.extend('ans' + 's' * (rank - 1) for rank in range(2, limit + 1))
+    return aliases
+
+
+def _ans_help_text(limit=ANS_HISTORY_LIMIT):
+    """Compose help text that describes exactly the slots the history limit provides."""
+    if limit <= 1:
+        saved = "Your last answer in a channel is saved as ans or ans1."
+    else:
+        examples = ", ".join(
+            "{} = ans{}".format("ans" + "s" * (rank - 1), rank)
+            for rank in range(2, min(limit, 4) + 1)
+        )
+        if limit > 3:
+            examples += ", ..."
+        if limit == 2:
+            slots = "ans or ans1 is the most recent, then ans2 is older"
+        else:
+            slots = ("ans or ans1 is the most recent, then ans2 through ans{} are older"
+                     .format(limit))
+        saved = ("Your last {} answers in a channel are saved: {}; extra trailing s "
+                 "characters also work ({}).".format(limit, slots, examples))
+    body = ("This calculator works by first validating the content of your query against a "
+            "whitelist, and then executing a python eval() on it, so some common syntax wont "
+            "work.  " + saved)
+    return "\n" + textwrap.fill(body, width=100) + "\nHere is the full symbol whitelist:\n"
+
+
+ANS_SLOT_TOKENS = '|'.join([*_ans_numeric_slots(), 'ans'])
+
 ACCEPTED_TOKENS = (r'[\[\]\-()*+/0-9=.,% |&<>~_^]|>=|<=|==|!=|factorial|randrange|isfinite|copysign'
                    r'|radians|isclose|degrees|randint|lgamma|choice|random|round|log1p|log10|ldexp'
                    r'|isnan|isinf|hypot|gamma|frexp|floor|expm1|atanh|atan2|asinh|acosh|False|range'
                    r'|tanh|sqrt|sinh|modf|log2|fmod|fabs|erfc|cosh|ceil|atan|asin|acos|else|True'
-                   r'|fsum|tan|sin|pow|nan|log|inf|gcd|sum|exp|erf|cos|for|not|abs|and|ans|pi|in|is|or'
-                   r'|if|e|j|x')
+                   r'|fsum|tan|sin|pow|nan|log|inf|gcd|sum|exp|erf|cos|for|not|abs|and|'
+                   + ANS_SLOT_TOKENS
+                   + r'|pi|in|is|or|if|e|j|x')
 
 ALTERED_TOKENS = {'^': '**', '_': 'ans'}
 
-HELP_MSG = '''
-This calculator works by first validating the content of your query against a whitelist, and then
-executing a python eval() on it, so some common syntax wont work.  Here is the full symbol whitelist:
-'''
+ANS_COMMAND_ALIASES = _ans_command_aliases()
+_ANS_S_ALIAS_RE = re.compile(_ans_s_alias_pattern())
+_ANS_REFERENCE_RE = re.compile(r'\bans([0-9]+)?\b')
+
+HELP_MSG = _ans_help_text()
+
+
+def _ans_history(stored):
+    """Normalize a stored per-channel value to a newest-first list of result strings."""
+    if isinstance(stored, list):
+        return [value for value in stored if isinstance(value, str)][:ANS_HISTORY_LIMIT]
+    if isinstance(stored, str):
+        return [stored]
+    return []
+
+
+def _expand_ans_aliases(inp):
+    """Expand trailing-s aliases like anss into ans2 (s count + 1)."""
+    return _ANS_S_ALIAS_RE.sub(lambda m: 'ans{}'.format(len(m.group(1)) + 1), inp)
+
+
+def _ans_references(inp):
+    """Return the set of ans slot numbers (1 = most recent) referenced in the input."""
+    return {int(index) if index else 1 for index in _ANS_REFERENCE_RE.findall(inp)}
+
+
+def _validate_saved_value(value):
+    """Check a stored result the same way the cog always has before interpolating it."""
+    if re.sub(ACCEPTED_TOKENS, '', value):
+        return False
+    try:
+        timeout_after(.2)(eval)(value)
+    except Exception:
+        return False
+    return True
 
 
 class Calculator(commands.Cog):
@@ -38,7 +119,7 @@ class Calculator(commands.Cog):
         """
         CONFIG: Config
         |   USERS: Config
-        |   |   ans: channel_id -> Any
+        |   |   ans: channel_id -> list[str]  (newest first, at most ANS_HISTORY_LIMIT)
         """
 
     async def red_get_data_for_user(self, *, user_id):
@@ -69,7 +150,7 @@ class Calculator(commands.Cog):
     @checks.bot_has_permissions(embed_links=True)
     async def calculator(self, ctx, *, inp):
         """Evaluate equations. Use helpcalc for more info."""
-        inp = inp.lower()
+        inp = _expand_ans_aliases(inp.lower())
         unaccepted = re.sub(ACCEPTED_TOKENS, '', inp)
         for token in ALTERED_TOKENS:
             inp = inp.replace(token, ALTERED_TOKENS[token])
@@ -81,28 +162,35 @@ class Calculator(commands.Cog):
             await ctx.send(inline(err_msg + '\n' + help_msg.format(ctx)))
             return
 
-        ans = (await self.config.user(ctx.author).ans()).get(str(ctx.channel.id))
+        stored = (await self.config.user(ctx.author).ans()).get(str(ctx.channel.id))
+        history = _ans_history(stored)
+        ans_refs = _ans_references(inp)
 
-        if re.search(r'\bans\b', inp) and ans is None:
+        if ans_refs and not history:
             await ctx.send("You don't have a previous result saved.")
             return
 
-        try:
-            timeout_after(.2)(eval)(ans)
-        except Exception:
-            if re.search(r'\bans\b', inp):
-                await ctx.send(f"The previous saved result ({ans}) was invalid.")
-                return
-            ans = "None"
+        if ans_refs and max(ans_refs) > len(history):
+            count = len(history)
+            await ctx.send("You only have {} previous result{} saved.".format(
+                count, "" if count == 1 else "s"))
+            return
 
-        if re.sub(ACCEPTED_TOKENS, '', ans):
-            if re.search(r'\bans\b', inp):
-                await ctx.send(f"The previous saved result ({ans}) was invalid.")
-                return
-            ans = "None"
+        assignments = []
+        for index, value in enumerate(history, start=1):
+            if not _validate_saved_value(value):
+                if index in ans_refs:
+                    await ctx.send(f"The previous saved result ({value}) was invalid.")
+                    return
+                value = "None"
+            if index == 1:
+                assignments.append(f"ans = ans1 = {value}")
+            else:
+                assignments.append(f"ans{index} = {value}")
 
-        cmd = '''{} -c "from math import *;from random import *;ans = {};print(eval('{}'), end='', flush=True)"'''.format(
-            sys.executable, ans, inp)
+        statements = ['from math import *', 'from random import *', *assignments,
+                      f"print(eval('{inp}'), end='', flush=True)"]
+        cmd = '''{} -c "{}"'''.format(sys.executable, ';'.join(statements))
 
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -131,9 +219,33 @@ class Calculator(commands.Cog):
             if re.fullmatch(r'-?\d{5,}\.?\d*', calc_result):
                 em.add_field(name='Result (Fancy)', value=humanize_number(float(calc_result)), inline=False)
             async with self.config.user(ctx.author).ans() as ans:
-                if calc_result is not None:
-                    ans[ctx.channel.id] = calc_result
+                channel_id = str(ctx.channel.id)
+                history = _ans_history(ans.get(channel_id))
+                history.insert(0, calc_result)
+                ans[channel_id] = history[:ANS_HISTORY_LIMIT]
             await ctx.send(embed=em)
+
+    @commands.command(name='ans', aliases=ANS_COMMAND_ALIASES)
+    async def ans(self, ctx):
+        """Recall a saved answer; ans/ans1 is the most recent. Extra s aliases work (e.g. anss = ans2)."""
+        invoked = _expand_ans_aliases(ctx.invoked_with.lower())
+        refs = _ans_references(invoked)
+        rank = min(refs) if refs else 1
+
+        stored = (await self.config.user(ctx.author).ans()).get(str(ctx.channel.id))
+        history = _ans_history(stored)
+
+        if not history:
+            await ctx.send("You don't have a previous result saved.")
+            return
+
+        if rank > len(history):
+            count = len(history)
+            await ctx.send("You only have {} previous result{} saved.".format(
+                count, "" if count == 1 else "s"))
+            return
+
+        await ctx.send(history[rank - 1])
 
     @commands.command()
     @checks.bot_has_permissions(embed_links=True)
