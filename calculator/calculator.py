@@ -6,30 +6,76 @@ import asyncio
 import discord
 import re
 import sys
+import textwrap
 from io import BytesIO
 from functools import reduce
 from redbot.core import Config, checks, commands
 from redbot.core.utils.chat_formatting import box, inline, humanize_number
 from tsutils.helper_functions import timeout_after
 
+ANS_HISTORY_LIMIT = 5
+
+
+def _ans_numeric_slots(limit=ANS_HISTORY_LIMIT):
+    """Return ans1..ansL, longest first so alternations prefer ans10 over ans1."""
+    return sorted(('ans{}'.format(rank) for rank in range(1, limit + 1)), key=len, reverse=True)
+
+
+def _ans_s_alias_pattern(limit=ANS_HISTORY_LIMIT):
+    """Regex for ans plus 1..L-1 extra s characters (s count + 1 is the rank). Never matches for L=1."""
+    if limit <= 1:
+        return r'(?!)'
+    return r'\bans(s{1,%d})\b' % (limit - 1)
+
+
+def _ans_command_aliases(limit=ANS_HISTORY_LIMIT):
+    """Aliases: ans1..ansL plus ans followed by s*(rank-1) for ranks 2..L."""
+    aliases = ['ans{}'.format(rank) for rank in range(1, limit + 1)]
+    aliases.extend('ans' + 's' * (rank - 1) for rank in range(2, limit + 1))
+    return aliases
+
+
+def _ans_help_text(limit=ANS_HISTORY_LIMIT):
+    """Compose help text that describes exactly the slots the history limit provides."""
+    if limit <= 1:
+        saved = "Your last answer in a channel is saved as ans or ans1."
+    else:
+        examples = ", ".join(
+            "{} = ans{}".format("ans" + "s" * (rank - 1), rank)
+            for rank in range(2, min(limit, 4) + 1)
+        )
+        if limit > 3:
+            examples += ", ..."
+        if limit == 2:
+            slots = "ans or ans1 is the most recent, then ans2 is older"
+        else:
+            slots = ("ans or ans1 is the most recent, then ans2 through ans{} are older"
+                     .format(limit))
+        saved = ("Your last {} answers in a channel are saved: {}; extra trailing s "
+                 "characters also work ({}).".format(limit, slots, examples))
+    body = ("This calculator works by first validating the content of your query against a "
+            "whitelist, and then executing a python eval() on it, so some common syntax wont "
+            "work.  " + saved)
+    return "\n" + textwrap.fill(body, width=100) + "\nHere is the full symbol whitelist:\n"
+
+
+ANS_SLOT_TOKENS = '|'.join([*_ans_numeric_slots(), 'ans'])
+
 ACCEPTED_TOKENS = (r'[\[\]\-()*+/0-9=.,% |&<>~_^]|>=|<=|==|!=|factorial|randrange|isfinite|copysign'
                    r'|radians|isclose|degrees|randint|lgamma|choice|random|round|log1p|log10|ldexp'
                    r'|isnan|isinf|hypot|gamma|frexp|floor|expm1|atanh|atan2|asinh|acosh|False|range'
                    r'|tanh|sqrt|sinh|modf|log2|fmod|fabs|erfc|cosh|ceil|atan|asin|acos|else|True'
-                   r'|fsum|tan|sin|pow|nan|log|inf|gcd|sum|exp|erf|cos|for|not|abs|and|ans[1-5]|ans'
-                   r'|pi|in|is|or|if|e|j|x')
+                   r'|fsum|tan|sin|pow|nan|log|inf|gcd|sum|exp|erf|cos|for|not|abs|and|'
+                   + ANS_SLOT_TOKENS
+                   + r'|pi|in|is|or|if|e|j|x')
 
 ALTERED_TOKENS = {'^': '**', '_': 'ans'}
 
-ANS_HISTORY_LIMIT = 5
+ANS_COMMAND_ALIASES = _ans_command_aliases()
+_ANS_S_ALIAS_RE = re.compile(_ans_s_alias_pattern())
+_ANS_REFERENCE_RE = re.compile(r'\bans([0-9]+)?\b')
 
-HELP_MSG = '''
-This calculator works by first validating the content of your query against a whitelist, and then
-executing a python eval() on it, so some common syntax wont work.  Your last five answers in a
-channel are saved: ans or ans1 is the most recent, ans2 (or anss) the one before that, ans3 (or
-ansss), ans4 (or anssss), and ans5 (or ansssss) are older in order.  Here is the full symbol
-whitelist:
-'''
+HELP_MSG = _ans_help_text()
 
 
 def _ans_history(stored):
@@ -43,12 +89,12 @@ def _ans_history(stored):
 
 def _expand_ans_aliases(inp):
     """Expand trailing-s aliases like anss into ans2 (s count + 1)."""
-    return re.sub(r'\bans(s{1,4})\b', lambda m: 'ans{}'.format(len(m.group(1)) + 1), inp)
+    return _ANS_S_ALIAS_RE.sub(lambda m: 'ans{}'.format(len(m.group(1)) + 1), inp)
 
 
 def _ans_references(inp):
     """Return the set of ans slot numbers (1 = most recent) referenced in the input."""
-    return {int(index) if index else 1 for index in re.findall(r'\bans([1-5])?\b', inp)}
+    return {int(index) if index else 1 for index in _ANS_REFERENCE_RE.findall(inp)}
 
 
 def _validate_saved_value(value):
@@ -73,7 +119,7 @@ class Calculator(commands.Cog):
         """
         CONFIG: Config
         |   USERS: Config
-        |   |   ans: channel_id -> list[str]  (newest first, at most 5)
+        |   |   ans: channel_id -> list[str]  (newest first, at most ANS_HISTORY_LIMIT)
         """
 
     async def red_get_data_for_user(self, *, user_id):
@@ -179,7 +225,7 @@ class Calculator(commands.Cog):
                 ans[channel_id] = history[:ANS_HISTORY_LIMIT]
             await ctx.send(embed=em)
 
-    @commands.command(name='ans', aliases=['ans1', 'ans2', 'ans3', 'ans4', 'ans5', 'anss', 'ansss', 'anssss', 'ansssss'])
+    @commands.command(name='ans', aliases=ANS_COMMAND_ALIASES)
     async def ans(self, ctx):
         """Recall a saved answer; ans/ans1 is the most recent. Extra s aliases work (e.g. anss = ans2)."""
         invoked = _expand_ans_aliases(ctx.invoked_with.lower())
