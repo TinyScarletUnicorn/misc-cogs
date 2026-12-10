@@ -41,6 +41,11 @@ def _ans_history(stored):
     return []
 
 
+def _expand_ans_aliases(inp):
+    """Expand trailing-s aliases like anss into ans2 (s count + 1)."""
+    return re.sub(r'\bans(s{1,4})\b', lambda m: 'ans{}'.format(len(m.group(1)) + 1), inp)
+
+
 def _ans_references(inp):
     """Return the set of ans slot numbers (1 = most recent) referenced in the input."""
     return {int(index) if index else 1 for index in re.findall(r'\bans([1-5])?\b', inp)}
@@ -99,8 +104,7 @@ class Calculator(commands.Cog):
     @checks.bot_has_permissions(embed_links=True)
     async def calculator(self, ctx, *, inp):
         """Evaluate equations. Use helpcalc for more info."""
-        inp = inp.lower()
-        inp = re.sub(r'\bans(s{1,4})\b', lambda m: 'ans{}'.format(len(m.group(1)) + 1), inp)
+        inp = _expand_ans_aliases(inp.lower())
         unaccepted = re.sub(ACCEPTED_TOKENS, '', inp)
         for token in ALTERED_TOKENS:
             inp = inp.replace(token, ALTERED_TOKENS[token])
@@ -174,6 +178,28 @@ class Calculator(commands.Cog):
                 history.insert(0, calc_result)
                 ans[channel_id] = history[:ANS_HISTORY_LIMIT]
             await ctx.send(embed=em)
+
+    @commands.command(name='ans', aliases=['ans1', 'ans2', 'ans3', 'ans4', 'ans5', 'anss', 'ansss', 'anssss', 'ansssss'])
+    async def ans(self, ctx):
+        """Recall a saved answer; ans/ans1 is the most recent. Extra s aliases work (e.g. anss = ans2)."""
+        invoked = _expand_ans_aliases(ctx.invoked_with.lower())
+        refs = _ans_references(invoked)
+        rank = min(refs) if refs else 1
+
+        stored = (await self.config.user(ctx.author).ans()).get(str(ctx.channel.id))
+        history = _ans_history(stored)
+
+        if not history:
+            await ctx.send("You don't have a previous result saved.")
+            return
+
+        if rank > len(history):
+            count = len(history)
+            await ctx.send("You only have {} previous result{} saved.".format(
+                count, "" if count == 1 else "s"))
+            return
+
+        await ctx.send(history[rank - 1])
 
     @commands.command()
     @checks.bot_has_permissions(embed_links=True)
