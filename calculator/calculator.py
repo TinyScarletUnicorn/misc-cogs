@@ -26,8 +26,9 @@ ANS_HISTORY_LIMIT = 5
 HELP_MSG = '''
 This calculator works by first validating the content of your query against a whitelist, and then
 executing a python eval() on it, so some common syntax wont work.  Your last five answers in a
-channel are saved: ans or ans1 is the most recent, ans2 the one before that, and so on up to ans5.
-Here is the full symbol whitelist:
+channel are saved: ans or ans1 is the most recent, ans2 (or anss) the one before that, ans3 (or
+ansss), ans4 (or anssss), and ans5 (or ansssss) are older in order.  Here is the full symbol
+whitelist:
 '''
 
 
@@ -99,6 +100,7 @@ class Calculator(commands.Cog):
     async def calculator(self, ctx, *, inp):
         """Evaluate equations. Use helpcalc for more info."""
         inp = inp.lower()
+        inp = re.sub(r'\bans(s{1,4})\b', lambda m: 'ans{}'.format(len(m.group(1)) + 1), inp)
         unaccepted = re.sub(ACCEPTED_TOKENS, '', inp)
         for token in ALTERED_TOKENS:
             inp = inp.replace(token, ALTERED_TOKENS[token])
