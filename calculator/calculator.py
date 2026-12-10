@@ -16,15 +16,44 @@ ACCEPTED_TOKENS = (r'[\[\]\-()*+/0-9=.,% |&<>~_^]|>=|<=|==|!=|factorial|randrang
                    r'|radians|isclose|degrees|randint|lgamma|choice|random|round|log1p|log10|ldexp'
                    r'|isnan|isinf|hypot|gamma|frexp|floor|expm1|atanh|atan2|asinh|acosh|False|range'
                    r'|tanh|sqrt|sinh|modf|log2|fmod|fabs|erfc|cosh|ceil|atan|asin|acos|else|True'
-                   r'|fsum|tan|sin|pow|nan|log|inf|gcd|sum|exp|erf|cos|for|not|abs|and|ans|pi|in|is|or'
-                   r'|if|e|j|x')
+                   r'|fsum|tan|sin|pow|nan|log|inf|gcd|sum|exp|erf|cos|for|not|abs|and|ans[1-5]|ans'
+                   r'|pi|in|is|or|if|e|j|x')
 
 ALTERED_TOKENS = {'^': '**', '_': 'ans'}
 
+ANS_HISTORY_LIMIT = 5
+
 HELP_MSG = '''
 This calculator works by first validating the content of your query against a whitelist, and then
-executing a python eval() on it, so some common syntax wont work.  Here is the full symbol whitelist:
+executing a python eval() on it, so some common syntax wont work.  Your last five answers in a
+channel are saved: ans or ans1 is the most recent, ans2 the one before that, and so on up to ans5.
+Here is the full symbol whitelist:
 '''
+
+
+def _ans_history(stored):
+    """Normalize a stored per-channel value to a newest-first list of result strings."""
+    if isinstance(stored, list):
+        return [value for value in stored if isinstance(value, str)][:ANS_HISTORY_LIMIT]
+    if isinstance(stored, str):
+        return [stored]
+    return []
+
+
+def _ans_references(inp):
+    """Return the set of ans slot numbers (1 = most recent) referenced in the input."""
+    return {int(index) if index else 1 for index in re.findall(r'\bans([1-5])?\b', inp)}
+
+
+def _validate_saved_value(value):
+    """Check a stored result the same way the cog always has before interpolating it."""
+    if re.sub(ACCEPTED_TOKENS, '', value):
+        return False
+    try:
+        timeout_after(.2)(eval)(value)
+    except Exception:
+        return False
+    return True
 
 
 class Calculator(commands.Cog):
@@ -38,7 +67,7 @@ class Calculator(commands.Cog):
         """
         CONFIG: Config
         |   USERS: Config
-        |   |   ans: channel_id -> Any
+        |   |   ans: channel_id -> list[str]  (newest first, at most 5)
         """
 
     async def red_get_data_for_user(self, *, user_id):
@@ -81,28 +110,35 @@ class Calculator(commands.Cog):
             await ctx.send(inline(err_msg + '\n' + help_msg.format(ctx)))
             return
 
-        ans = (await self.config.user(ctx.author).ans()).get(str(ctx.channel.id))
+        stored = (await self.config.user(ctx.author).ans()).get(str(ctx.channel.id))
+        history = _ans_history(stored)
+        ans_refs = _ans_references(inp)
 
-        if re.search(r'\bans\b', inp) and ans is None:
+        if ans_refs and not history:
             await ctx.send("You don't have a previous result saved.")
             return
 
-        try:
-            timeout_after(.2)(eval)(ans)
-        except Exception:
-            if re.search(r'\bans\b', inp):
-                await ctx.send(f"The previous saved result ({ans}) was invalid.")
-                return
-            ans = "None"
+        if ans_refs and max(ans_refs) > len(history):
+            count = len(history)
+            await ctx.send("You only have {} previous result{} saved.".format(
+                count, "" if count == 1 else "s"))
+            return
 
-        if re.sub(ACCEPTED_TOKENS, '', ans):
-            if re.search(r'\bans\b', inp):
-                await ctx.send(f"The previous saved result ({ans}) was invalid.")
-                return
-            ans = "None"
+        assignments = []
+        for index, value in enumerate(history, start=1):
+            if not _validate_saved_value(value):
+                if index in ans_refs:
+                    await ctx.send(f"The previous saved result ({value}) was invalid.")
+                    return
+                value = "None"
+            if index == 1:
+                assignments.append(f"ans = ans1 = {value}")
+            else:
+                assignments.append(f"ans{index} = {value}")
 
-        cmd = '''{} -c "from math import *;from random import *;ans = {};print(eval('{}'), end='', flush=True)"'''.format(
-            sys.executable, ans, inp)
+        statements = ['from math import *', 'from random import *', *assignments,
+                      f"print(eval('{inp}'), end='', flush=True)"]
+        cmd = '''{} -c "{}"'''.format(sys.executable, ';'.join(statements))
 
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -131,8 +167,10 @@ class Calculator(commands.Cog):
             if re.fullmatch(r'-?\d{5,}\.?\d*', calc_result):
                 em.add_field(name='Result (Fancy)', value=humanize_number(float(calc_result)), inline=False)
             async with self.config.user(ctx.author).ans() as ans:
-                if calc_result is not None:
-                    ans[ctx.channel.id] = calc_result
+                channel_id = str(ctx.channel.id)
+                history = _ans_history(ans.get(channel_id))
+                history.insert(0, calc_result)
+                ans[channel_id] = history[:ANS_HISTORY_LIMIT]
             await ctx.send(embed=em)
 
     @commands.command()
