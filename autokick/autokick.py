@@ -20,7 +20,7 @@ class AutoKick(commands.Cog):
         self.bot = bot
 
         self.config = Config.get_conf(self, identifier=3260)
-        self.config.register_guild(kick_role=None, log_channel=None)
+        self.config.register_guild(kick_role=None, kick_channel=None, log_channel=None)
 
     async def red_get_data_for_user(self, *, user_id):
         """Get a user's personal data."""
@@ -57,16 +57,32 @@ class AutoKick(commands.Cog):
 
     @autokick.group(name='channel')
     async def ak_channel(self, ctx):
-        """Autokick logging channel"""
+        """Autokick users when they speak in a channel"""
 
     @ak_channel.command(name="set")
     async def ak_c_set(self, ctx, channel: discord.TextChannel):
+        """Set the autokick channel"""
+        await self.config.guild(ctx.guild).kick_channel.set(channel.id)
+        await ctx.tick()
+
+    @ak_channel.command(name="optout")
+    async def ak_c_optout(self, ctx):
+        """Remove the autokick channel"""
+        await self.config.guild(ctx.guild).kick_channel.set(None)
+        await ctx.tick()
+
+    @autokick.group(name='logchannel')
+    async def ak_logchannel(self, ctx):
+        """Autokick logging channel"""
+
+    @ak_logchannel.command(name="set")
+    async def ak_lc_set(self, ctx, channel: discord.TextChannel):
         """Set the autokick log channel"""
         await self.config.guild(ctx.guild).log_channel.set(channel.id)
         await ctx.tick()
 
-    @ak_channel.command(name="remove")
-    async def ak_c_optout(self, ctx):
+    @ak_logchannel.command(name="remove")
+    async def ak_lc_optout(self, ctx):
         """Remove the autokick log channel"""
         await self.config.guild(ctx.guild).log_channel.set(None)
         await ctx.tick()
@@ -84,16 +100,35 @@ class AutoKick(commands.Cog):
                 pass
             try:
                 await member.kick(reason='AutoKick Role')
-                await self.log_kick(member)
+                await self.log_kick(member, f"{member.name} ({member.id}) was kicked by AutoKick for adding a honeypot role.")
             except discord.Forbidden:
                 logger.exception(f"Unable to kick user {member}")
 
-    async def log_kick(self, member: discord.Member):
+    @commands.Cog.listener('on_message')
+    async def on_message(self, message):
+        if message.guild is None or message.channel.id != await self.config.guild(message.guild).kick_channel():
+            return
+
+        # Don't kick members who have kick permissions
+        if message.channel.permissions_for(message.author).kick_members:
+            return
+
+        try:
+            await message.author.send(self.DM_TEXT)
+        except discord.Forbidden:
+            pass
+        try:
+            await message.author.kick(reason='AutoKick Role')
+            await self.log_kick(message.author, f"{message.author.name} ({message.author.id}) was kicked by AutoKick for typing in a honeypot channel.")
+        except discord.Forbidden:
+            logger.exception(f"Unable to kick user {message.author}")
+
+    async def log_kick(self, member: discord.Member, message: str):
         if (ch_id := await self.config.guild(member.guild).log_channel()) is None:
             return
         if (ch := member.guild.get_channel(ch_id)) is None:
             return
-        await ch.send(f"{member.name} ({member.id}) was kicked by AutoKick for adding a honeypot role.")
+        await ch.send(message)
 
     async def kick_users(self):
         for gid in await self.config.all_guilds():
@@ -110,6 +145,6 @@ class AutoKick(commands.Cog):
                     pass
                 try:
                     await baduser.kick(reason='AutoKick Role')
-                    await self.log_kick(baduser)
+                    await self.log_kick(baduser, f"{baduser.name} ({baduser.id}) was kicked by AutoKick.")
                 except discord.Forbidden:
                     logger.exception(f"Unable to kick user {baduser}")
