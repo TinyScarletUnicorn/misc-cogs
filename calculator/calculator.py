@@ -6,6 +6,7 @@ import asyncio
 import discord
 import re
 import sys
+from decimal import localcontext
 from io import BytesIO
 from functools import reduce
 from redbot.core import Config, checks, commands
@@ -129,7 +130,13 @@ class Calculator(commands.Cog):
             em.add_field(name='Input', value='`{}`'.format(inp))
             em.add_field(name='Result', value=calc_result)
             if re.fullmatch(r'-?\d{5,}\.?\d*', calc_result):
-                em.add_field(name='Result (Fancy)', value=humanize_number(float(calc_result)), inline=False)
+                number = float(calc_result) if '.' in calc_result else int(calc_result)
+                with localcontext() as context:
+                    # Babel quantizes the number to three decimal places before grouping it.
+                    context.prec = max(context.prec, len(calc_result) + 3)
+                    fancy = humanize_number(number)
+                if len(fancy) <= 1024:
+                    em.add_field(name='Result (Fancy)', value=fancy, inline=False)
             async with self.config.user(ctx.author).ans() as ans:
                 if calc_result is not None:
                     ans[ctx.channel.id] = calc_result
