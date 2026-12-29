@@ -52,6 +52,11 @@ class ModTools(commands.Cog):
     @checks.mod_or_permissions(manage_guild=True)
     async def onlinecount(self, ctx):
         """Counts online members of a guild"""
+        if not self.bot.intents.members or not self.bot.intents.presences:
+            return await ctx.send(
+                "I need both the Server Members and Presence intents to count online members."
+            )
+
         gonline = gmobile = conline = cmobile = 0
         for member in ctx.guild.members:
             gonline += member.status is discord.Status.online
@@ -72,6 +77,9 @@ class ModTools(commands.Cog):
     @checks.mod_or_permissions(manage_messages=True)
     async def usernamesearch(self, ctx, search):
         """Lists all users who have a specified string in their name"""
+        if not self.bot.intents.members:
+            return await ctx.send("I need the Server Members intent to search usernames.")
+
         users = []
         for member in ctx.guild.members:
             if search.lower() in member.name.lower():
