@@ -6,6 +6,7 @@ import asyncio
 import discord
 import re
 import sys
+from decimal import Decimal, localcontext
 from io import BytesIO
 from functools import reduce
 from redbot.core import Config, checks, commands
@@ -25,6 +26,13 @@ HELP_MSG = '''
 This calculator works by first validating the content of your query against a whitelist, and then
 executing a python eval() on it, so some common syntax wont work.  Here is the full symbol whitelist:
 '''
+
+
+def format_result(value):
+    """Keep every integer digit and leave room for locale-specific rounding."""
+    with localcontext() as context:
+        context.prec = max(context.prec, len(value) + 4)
+        return humanize_number(Decimal(value))
 
 
 class Calculator(commands.Cog):
@@ -129,7 +137,9 @@ class Calculator(commands.Cog):
             em.add_field(name='Input', value='`{}`'.format(inp))
             em.add_field(name='Result', value=calc_result)
             if re.fullmatch(r'-?\d{5,}\.?\d*', calc_result):
-                em.add_field(name='Result (Fancy)', value=humanize_number(float(calc_result)), inline=False)
+                formatted = format_result(calc_result)
+                if len(formatted) <= 1024:
+                    em.add_field(name='Result (Fancy)', value=formatted, inline=False)
             async with self.config.user(ctx.author).ans() as ans:
                 if calc_result is not None:
                     ans[ctx.channel.id] = calc_result
